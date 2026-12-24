@@ -1,0 +1,125 @@
+name: redactapp
+
+services:
+  mariadb:
+    image: mariadb:11
+    restart: unless-stopped
+    command: ["--max-allowed-packet=128M", "--character-set-server=utf8mb4", "--collation-server=utf8mb4_swedish_ci"]
+    environment:
+      MARIADB_ROOT_PASSWORD: ${DATABASE_ROOT_PASSWORD:?Sätt DATABASE_ROOT_PASSWORD i .env}
+      MARIADB_DATABASE: ${DATABASE_NAME:-redactapp}
+      MARIADB_USER: ${DATABASE_USER:-redactapp}
+      MARIADB_PASSWORD: ${DATABASE_PASSWORD:?Sätt DATABASE_PASSWORD i .env}
+    volumes:
+      - db-data:/var/lib/mysql
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks: [internal]
+    # Avkommentera för att nå databasen från värden under utveckling
+    # ports: ["3306:3306"]
+
+  gotenberg:
+    image: gotenberg/gotenberg:8
+    restart: unless-stopped
+    command: ["gotenberg", "--api-timeout=120s", "--chromium-disable-javascript=true"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:3000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+    networks: [internal]
+
+  redact-engine:
+    build:
+      context: ./services/redact-engine
+    image: redactapp/redact-engine:latest
+    pull_policy: build
+    restart: unless-stopped
+    environment:
+      NER_ENABLED: ${NER_ENABLED:-1}
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+    volumes:
+      # Valfria namnlistor (*.txt, ett namn per rad) som komplement till AI-modellen. Läses vid start.
+      - ./data/names:/srv/data/names:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 15s
+      timeout: 5s
+      start_period: 120s
+      retries: 10
+    networks: [internal]
+
+  cleanup:
+    # Samma image som redact-engine (byggs lokalt, hämtas aldrig från registry)
+    build:
+      context: ./services/redact-engine
+    image: redactapp/redact-engine:latest
+    pull_policy: build
+    restart: unless-stopped
+    command: ["python", "-m", "app.cleanup"]
+    environment:
+      DATABASE_HOST: mariadb
+      DATABASE_PORT: 3306
+      DATABASE_NAME: ${DATABASE_NAME:-redactapp}
+      DATABASE_USER: ${DATABASE_USER:-redactapp}
+      DATABASE_PASSWORD: ${DATABASE_PASSWORD}
+      CLEANUP_INTERVAL_HOURS: ${CLEANUP_INTERVAL_HOURS:-24}
+      DRAFT_TTL_HOURS: ${DRAFT_TTL_HOURS:-24}
+    depends_on:
+      mariadb: { condition: service_healthy }
+      redact-engine: { condition: service_started }
+    networks: [internal]
+
+  app:
+    build: .
+    image: redactapp/app:latest
+    pull_policy: build
+    restart: unless-stopped
+    ports:
+      - "${APP_PORT:-3000}:3000"
+    environment:
+      DATABASE_HOST: mariadb
+      DATABASE_PORT: 3306
+      DATABASE_NAME: ${DATABASE_NAME:-redactapp}
+      DATABASE_USER: ${DATABASE_USER:-redactapp}
+      DATABASE_PASSWORD: ${DATABASE_PASSWORD}
+      NEXTAUTH_URL: ${NEXTAUTH_URL:-http://localhost:3000}
+      NEXTAUTH_SECRET: ${NEXTAUTH_SECRET:?Sätt NEXTAUTH_SECRET i .env}
+      AZURE_AD_CLIENT_ID: ${AZURE_AD_CLIENT_ID:-}
+      AZURE_AD_CLIENT_SECRET: ${AZURE_AD_CLIENT_SECRET:-}
+      AZURE_AD_TENANT_ID: ${AZURE_AD_TENANT_ID:-}
+      # Kryptering av hemligheter i inloggningskonfigurationen (adminsidan)
+      CONFIG_ENCRYPTION_KEY: ${CONFIG_ENCRYPTION_KEY:-}
+      # Skapar ett lokalt admin-konto vid start om det inte finns
+      BOOTSTRAP_ADMIN_USERNAME: ${BOOTSTRAP_ADMIN_USERNAME:-}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
+      # Nödläge: tvinga på lokal inloggning oavsett adminkonfiguration
+      AUTH_FORCE_LOCAL: ${AUTH_FORCE_LOCAL:-false}
+      # Dev-inloggning utan IdP – endast för utveckling/test
+      DEV_LOGIN_ENABLED: ${DEV_LOGIN_ENABLED:-false}
+      DEV_LOGIN_ROLE: ${DEV_LOGIN_ROLE:-admin}
+      DEV_LOGIN_USER: ${DEV_LOGIN_USER:-dev}
+      DEV_LOGIN_PASSWORD: ${DEV_LOGIN_PASSWORD:-dev}
+      ENGINE_URL: http://redact-engine:8000
+      GOTENBERG_URL: http://gotenberg:3000
+      RETENTION_DAYS: ${RETENTION_DAYS:-30}
+      # Länk till källkoden för versionen som körs (AGPL-3.0); visas på inloggningssidan och i sidfoten
+      SOURCE_CODE_URL: ${SOURCE_CODE_URL:-}
+    depends_on:
+      mariadb: { condition: service_healthy }
+      gotenberg: { condition: service_healthy }
+      redact-engine: { condition: service_healthy }
+    networks: [internal, web]
+
+volumes:
+  db-data:
+
+networks:
+  internal:
+    internal: true
+  web:
